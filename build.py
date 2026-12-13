@@ -135,7 +135,7 @@ if __name__ == "__main__":
     gen_translations("./src/lang/", "build/translations.json")
     gen_manifest("./src/manifest.json", "build/manifest.json")
 
-    vendor_pypi_package("python-minifier==3.2.0", "src/tools_vfs/lib")
+    vendor_pypi_package("python-minifier==3.4.0", "src/tools_vfs/lib")
     patch_python_minifier("src/tools_vfs/lib")
     gen_tar("src/tools_vfs", "build/assets/tools_vfs.tar.gz")
     gen_tar("src/vm_vfs", "build/assets/vm_vfs.tar.gz")
