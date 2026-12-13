@@ -35,10 +35,10 @@ function assert(condition, msg) {
     if (!condition) throw new Error(msg || 'Assertion failed')
 }
 
-function request(port, { method = 'POST', headers = {}, body = '' } = {}) {
+function request(port, { method = 'POST', headers = {}, body = '', reqPath = '/compile' } = {}) {
     return new Promise((resolve, reject) => {
         const req = http.request({
-            host: '127.0.0.1', port, path: '/compile', method, headers,
+            host: '127.0.0.1', port, path: reqPath, method, headers,
         }, (res) => {
             const chunks = []
             res.on('data', (c) => chunks.push(c))
@@ -61,6 +61,14 @@ function post(port, body, headers = {}) {
     })
 }
 
+function postFlash(port, body, headers = {}) {
+    return request(port, {
+        reqPath: '/flash-bootloader',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: typeof body === 'string' ? body : JSON.stringify(body),
+    })
+}
+
 let stubCount = 0
 function makeStub(dir, script) {
     const bin = path.join(dir, `fake-arduino-cli-${stubCount++}`)
@@ -69,12 +77,19 @@ function makeStub(dir, script) {
     return bin
 }
 
-async function startServer(bin, timeoutMs) {
+async function startServer(bin, timeoutMs, compileExtra = {}) {
     const buildDir = fs.mkdtempSync(path.join(os.tmpdir(), 'riscfruit-compile-test-'))
     fs.writeFileSync(path.join(buildDir, 'index.html'), '<title>test</title>')
-    const server = new IDEServer(buildDir, { compile: { bin, timeoutMs } })
+    const server = new IDEServer(buildDir, { compile: { bin, timeoutMs, ...compileExtra } })
     const port = await server.start()
     return { server, port, buildDir }
+}
+
+function fakeUf2() {
+    const buf = Buffer.alloc(512, 0x41)
+    buf.writeUInt32LE(0x0a324655, 0)
+    buf.writeUInt32LE(0x9e5d5157, 4)
+    return buf
 }
 
 async function stopServer({ server, buildDir }) {
@@ -220,7 +235,8 @@ console.log('compile endpoint tests:')
             const previous = process.env.TMPDIR
             process.env.TMPDIR = '/definitely/not/a/real/dir-riscfruit-test'
             try {
-                const res = await post(badTmpCtx.port, sketch)
+                const unique = { files: { 'sketch.ino': `// internal-test-${Date.now()}\nvoid setup() {}\n` } }
+                const res = await post(badTmpCtx.port, unique)
                 assert(res.status === 500 && res.json.error === 'internal', res.text)
             } finally {
                 if (previous === undefined) delete process.env.TMPDIR
@@ -230,6 +246,76 @@ console.log('compile endpoint tests:')
     } finally {
         await stopServer(badTmpCtx)
     }
+
+    // Same sketch twice: the compiler must run only once (result cache).
+    const countFile = path.join(tmp, 'compile-count.txt')
+    const countStub = makeStub(tmp, `
+echo x >> ${countFile}
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in --output-dir) out="$2"; shift 2 ;; *) shift ;; esac
+done
+mkdir -p "$out"
+printf 'UF2FAKEBYTES' > "$out/sketch.ino.uf2"
+echo "Sketch uses 100 bytes"
+`)
+    const cacheCtx = await startServer(countStub)
+    try {
+        await test('identical second compile hits the cache', async () => {
+            const unique = { files: { 'sketch.ino': `// cache-test-${Date.now()}\nvoid setup() {}\n` } }
+            const first = await post(cacheCtx.port, unique)
+            assert(first.status === 200 && first.json.ok === true, first.text)
+            const second = await post(cacheCtx.port, unique)
+            assert(second.status === 200 && second.json.ok === true, second.text)
+            assert(second.json.log.includes('reused from cache'), second.text)
+            const runs = fs.readFileSync(countFile, 'utf8').trim().split('\n').length
+            assert(runs === 1, `compiler ran ${runs} times`)
+        })
+    } finally {
+        await stopServer(cacheCtx)
+    }
+
+    // Direct BOOTSEL-drive flashing against a fake drive directory.
+    const flashRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'riscfruit-flash-test-'))
+    const driveDir = path.join(flashRoot, 'user', 'RP2350')
+    fs.mkdirSync(driveDir, { recursive: true })
+    fs.writeFileSync(path.join(driveDir, 'INFO_UF2.TXT'), 'Model: Raspberry Pi RP2350\nBoard-ID: RP2350\n')
+    const flashCtx = await startServer(okStub, undefined, { driveRoots: [flashRoot] })
+    try {
+        await test('flash writes UF2 to the RP2350 drive', async () => {
+            const uf2 = fakeUf2()
+            const res = await postFlash(flashCtx.port, { uf2: uf2.toString('base64') })
+            assert(res.status === 200 && res.json.ok === true, res.text)
+            const written = fs.readFileSync(path.join(driveDir, 'sketch.ino.uf2'))
+            assert(written.equals(uf2), 'written bytes match')
+        })
+
+        await test('flash rejects non-UF2 data', async () => {
+            const res = await postFlash(flashCtx.port, { uf2: Buffer.from('nope').toString('base64') })
+            assert(res.status === 400 && res.json.error === 'invalid_request', res.text)
+        })
+
+        await test('flash rejects evil Origin', async () => {
+            const res = await postFlash(flashCtx.port,
+                { uf2: fakeUf2().toString('base64') }, { Origin: 'https://evil.example' })
+            assert(res.status === 403 && res.json.error === 'forbidden', res.text)
+        })
+    } finally {
+        await stopServer(flashCtx)
+    }
+
+    const emptyRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'riscfruit-flash-empty-'))
+    const noDriveCtx = await startServer(okStub, undefined, { driveRoots: [emptyRoot] })
+    try {
+        await test('flash without a drive is a clean 404', async () => {
+            const res = await postFlash(noDriveCtx.port, { uf2: fakeUf2().toString('base64') })
+            assert(res.status === 404 && res.json.error === 'no_bootloader_drive', res.text)
+        })
+    } finally {
+        await stopServer(noDriveCtx)
+        fs.rmSync(emptyRoot, { recursive: true, force: true })
+    }
+    fs.rmSync(flashRoot, { recursive: true, force: true })
 }
 
 fs.rmSync(tmp, { recursive: true, force: true })

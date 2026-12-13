@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 
 export const COMPILE_FQBNS = [
@@ -10,6 +11,7 @@ export const COMPILE_FQBNS = [
 
 const DEFAULT_FQBN = COMPILE_FQBNS[0]
 const MAX_BODY_BYTES = 1024 * 1024
+const MAX_FLASH_BODY_BYTES = 8 * 1024 * 1024
 const MAX_FILES = 20
 const MAX_FILE_BYTES = 512 * 1024
 const MAX_LOG_CHARS = 64 * 1024
@@ -99,13 +101,13 @@ export function validateCompileRequest(body) {
     return { fqbn, files: parsed }
 }
 
-function readBody(req) {
+function readBody(req, maxBytes = MAX_BODY_BYTES) {
     return new Promise((resolve, reject) => {
         const chunks = []
         let total = 0
         req.on('data', (chunk) => {
             total += chunk.length
-            if (total > MAX_BODY_BYTES) {
+            if (total > maxBytes) {
                 chunks.length = 0
                 reject({ status: 413, error: 'too_large', log: 'request body too large' })
                 return
@@ -115,6 +117,42 @@ function readBody(req) {
         req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
         req.on('error', reject)
     })
+}
+
+// Finds a mounted RP2350 BOOTSEL drive by looking for its INFO_UF2.TXT.
+// Default roots cover Linux removable-media mount points (/run/media/<user>
+// and /media/<user> are two levels deep, /mnt is one).
+export async function findBootloaderDrive(roots) {
+    const candidates = []
+    for (const root of roots) {
+        let entries
+        try {
+            entries = await fs.promises.readdir(root, { withFileTypes: true })
+        } catch {
+            continue
+        }
+        for (const entry of entries) {
+            if (!entry.isDirectory()) continue
+            const first = path.join(root, entry.name)
+            candidates.push(first)
+            let subEntries
+            try {
+                subEntries = await fs.promises.readdir(first, { withFileTypes: true })
+            } catch {
+                continue
+            }
+            for (const sub of subEntries) {
+                if (sub.isDirectory()) candidates.push(path.join(first, sub.name))
+            }
+        }
+    }
+    for (const dir of candidates) {
+        try {
+            const info = await fs.promises.readFile(path.join(dir, 'INFO_UF2.TXT'), 'utf8')
+            if (/RP2350/i.test(info)) return dir
+        } catch {}
+    }
+    return null
 }
 
 export class CompileBridge {
@@ -128,8 +166,51 @@ export class CompileBridge {
         const timeout = options.timeoutMs
             || Number(process.env.VIPERIDE_COMPILE_TIMEOUT_MS)
         this.timeoutMs = Number.isFinite(timeout) && timeout > 0 ? timeout : 300000
+        this.cacheDir = options.cacheDir
+            || path.join(os.tmpdir(), 'riscfruit-compile-cache')
+        this.driveRoots = options.driveRoots
+            || ['/run/media', '/media', '/mnt']
         this.busy = false
         this.child = null
+    }
+
+    _cacheKey(request) {
+        const hash = crypto.createHash('sha256')
+        hash.update(this.bin)
+        hash.update('\0')
+        hash.update(request.fqbn)
+        hash.update('\0')
+        hash.update(this.libraries || '')
+        const sorted = [...request.files].sort((a, b) => a.name.localeCompare(b.name))
+        for (const file of sorted) {
+            hash.update('\0')
+            hash.update(file.name)
+            hash.update('\0')
+            hash.update(file.source)
+        }
+        return hash.digest('hex')
+    }
+
+    async _readCache(key) {
+        try {
+            const uf2 = await fs.promises.readFile(path.join(this.cacheDir, `${key}.uf2`))
+            if (!uf2.length) return null
+            let log = ''
+            try {
+                log = await fs.promises.readFile(path.join(this.cacheDir, `${key}.log`), 'utf8')
+            } catch {}
+            return { uf2, log }
+        } catch {
+            return null
+        }
+    }
+
+    async _writeCache(key, uf2, log) {
+        try {
+            await fs.promises.mkdir(this.cacheDir, { recursive: true })
+            await fs.promises.writeFile(path.join(this.cacheDir, `${key}.uf2`), uf2)
+            await fs.promises.writeFile(path.join(this.cacheDir, `${key}.log`), log)
+        } catch {}
     }
 
     _killChild(signal) {
@@ -191,6 +272,22 @@ export class CompileBridge {
             })
         }
 
+        // Result cache: the same sketch compiled twice (Verify, then Run)
+        // is the common case, and a cold compile takes about a minute.
+        const cacheKey = this._cacheKey(request)
+        const cached = await this._readCache(cacheKey)
+        if (cached) {
+            console.error(`[ViperIDE MCP] compile cache hit: ${request.fqbn}`)
+            return sendJson(res, 200, {
+                ok: true,
+                filename: 'sketch.ino.uf2',
+                size: cached.uf2.length,
+                uf2: cached.uf2.toString('base64'),
+                log: `${cached.log}\n(compiled result reused from cache)`,
+                fqbn: request.fqbn,
+            })
+        }
+
         if (this.busy) {
             return sendJson(res, 429, { ok: false, error: 'busy' })
         }
@@ -241,6 +338,7 @@ export class CompileBridge {
                     log: `${result.log}\ncompiler did not produce sketch.ino.uf2`,
                 })
             }
+            await this._writeCache(cacheKey, uf2, result.log)
             return sendJson(res, 200, {
                 ok: true,
                 filename: 'sketch.ino.uf2',
@@ -260,6 +358,85 @@ export class CompileBridge {
             if (tmpDir) {
                 await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
             }
+        }
+    }
+
+    // Writes a compiled UF2 to a mounted RP2350 BOOTSEL drive on this
+    // machine, so flashing needs no browser folder picker. The board must
+    // already be in BOOTSEL mode; the UF2 magic is checked before writing,
+    // and the write target must contain an RP2350 INFO_UF2.TXT.
+    async handleFlash(req, res) {
+        if (req.method !== 'POST') {
+            return sendJson(res, 405, { ok: false, error: 'method_not_allowed' })
+        }
+        if (!isLocalRequest(req)) {
+            console.error('[ViperIDE MCP] flash rejected: non-local Origin/Host')
+            return sendJson(res, 403, { ok: false, error: 'forbidden' })
+        }
+        const contentType = req.headers['content-type'] || ''
+        if (!contentType.toLowerCase().includes('application/json')) {
+            return sendJson(res, 400, {
+                ok: false, error: 'invalid_request', log: 'Content-Type must be application/json',
+            })
+        }
+
+        let body
+        try {
+            body = JSON.parse(await readBody(req, MAX_FLASH_BODY_BYTES))
+        } catch (err) {
+            if (err && err.status) {
+                if (err.status === 413) res.once('finish', () => req.destroy())
+                return sendJson(res, err.status, { ok: false, error: err.error, log: err.log },
+                    err.status === 413 ? { Connection: 'close' } : {})
+            }
+            return sendJson(res, 400, {
+                ok: false, error: 'invalid_request', log: 'request body is not valid JSON',
+            })
+        }
+
+        const uf2 = (body && typeof body.uf2 === 'string')
+            ? Buffer.from(body.uf2, 'base64')
+            : null
+        if (!uf2 || uf2.length < 512 || uf2.length > MAX_FLASH_BODY_BYTES) {
+            return sendJson(res, 400, {
+                ok: false, error: 'invalid_request', log: 'uf2 must be a base64 UF2 image',
+            })
+        }
+        const magic0 = uf2.readUInt32LE(0)
+        const magic1 = uf2.readUInt32LE(4)
+        if (magic0 !== 0x0a324655 || magic1 !== 0x9e5d5157) {
+            return sendJson(res, 400, {
+                ok: false, error: 'invalid_request', log: 'data does not start with UF2 magic',
+            })
+        }
+
+        try {
+            const dir = await findBootloaderDrive(this.driveRoots)
+            if (!dir) {
+                return sendJson(res, 404, {
+                    ok: false, error: 'no_bootloader_drive',
+                    log: 'No RP2350 BOOTSEL drive found. Hold the board button while plugging it in, then try again.',
+                })
+            }
+            const dest = path.join(dir, 'sketch.ino.uf2')
+            const handle = await fs.promises.open(dest, 'w')
+            try {
+                await handle.writeFile(uf2)
+                await handle.sync().catch(() => {})
+            } finally {
+                // The bootloader reboots as soon as the copy lands, so a
+                // close error here is the expected success signal on RP2.
+                await handle.close().catch(() => {})
+            }
+            console.error(`[ViperIDE MCP] flash: wrote sketch.ino.uf2 (${uf2.length} bytes) to ${dir}`)
+            return sendJson(res, 200, {
+                ok: true, filename: 'sketch.ino.uf2', size: uf2.length, drive: path.basename(dir),
+            })
+        } catch (err) {
+            console.error('[ViperIDE MCP] flash internal error:', err)
+            return sendJson(res, 500, {
+                ok: false, error: 'internal', log: String((err && err.message) || err),
+            })
         }
     }
 

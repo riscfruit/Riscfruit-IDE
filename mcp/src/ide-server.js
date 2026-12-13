@@ -95,6 +95,10 @@ export class IDEServer {
             await this.compileBridge.handle(req, res)
             return
         }
+        if (urlPath === '/flash-bootloader') {
+            await this.compileBridge.handleFlash(req, res)
+            return
+        }
         if (urlPath === '/') urlPath = '/index.html'
 
         const filePath = path.join(this.buildDir, urlPath)

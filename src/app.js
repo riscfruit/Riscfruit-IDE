@@ -21,7 +21,7 @@ import { FitAddon } from '@xterm/addon-fit'
 
 import { isStandalonePWA } from 'is-standalone-pwa';
 import { addUpdateHandler, createNewEditor, getEditorFromElement } from './editor.js'
-import { isCppFile, compileCpp, resolveCompileUrl } from './cpp_compile.js'
+import { isCppFile, compileCpp, resolveCompileUrl, flashUf2 } from './cpp_compile.js'
 import { hasDirectoryPicker, pickDrive, writeFileToDrive, parseInfoUf2 } from './flasher/drive.js'
 import { displayOpenFile, createTab, getTabFileName, getTabEditorElement } from './editor_tabs.js'
 import { serial as webSerialPolyfill } from 'web-serial-polyfill'
@@ -1478,14 +1478,7 @@ async function compileCurrentCppInner() {
     const files = await collectCppSketchFiles()
     const result = await compileCpp({ url, files, fqbn })
     writeCppLog(result.log)
-    if (!result.ok) {
-        const messages = {
-            compile_failed: 'Compilation failed - see Terminal for compiler output',
-            timeout: 'Compilation timed out - see Terminal for compiler output',
-            network_error: 'Cannot reach the compile service - see Terminal for details',
-        }
-        toastr.error(messages[result.error] || sanitizeHTML(result.error), 'C++ compile failed')
-    }
+    if (!result.ok) cppCompileFailedToast(result)
     return result
 }
 
@@ -1551,6 +1544,114 @@ export async function downloadCompiledUf2() {
     const name = downloadUf2Bytes(result.filename, result.uf2Bytes)
     analytics.track('C++ UF2 Downloaded')
     toastr.success(`Downloaded ${name}`)
+}
+
+function cppCompileFailedToast(result) {
+    const messages = {
+        compile_failed: 'Compilation failed - see Terminal for compiler output',
+        timeout: 'Compilation timed out - see Terminal for compiler output',
+        network_error: 'Cannot reach the compile service - see Terminal for details',
+    }
+    toastr.error(messages[result.error] || sanitizeHTML(result.error), 'C++ compile failed')
+}
+
+/* Picks sketch files from the local disk (no device staging needed):
+   the File System Access picker where available, a multiple file input
+   otherwise. Resolves to {basename: source}, or {} when cancelled. */
+async function pickLocalSketchFiles() {
+    if (typeof window.showOpenFilePicker === 'function') {
+        const handles = await window.showOpenFilePicker({
+            multiple: true,
+            excludeAcceptAllOption: false,
+            types: [{
+                description: 'Arduino/C++ sketch files',
+                accept: { 'text/plain': ['.ino', '.cpp', '.cc', '.cxx', '.c', '.h', '.hpp'] },
+            }],
+        })
+        const files = {}
+        for (const handle of handles) {
+            files[handle.name] = await (await handle.getFile()).text()
+        }
+        return files
+    }
+    return new Promise((resolve) => {
+        const input = document.createElement('input')
+        input.type = 'file'
+        input.multiple = true
+        input.accept = '.ino,.cpp,.cc,.cxx,.c,.h,.hpp'
+        input.onchange = async () => {
+            const files = {}
+            for (const file of input.files || []) {
+                files[file.name] = await file.text()
+            }
+            resolve(files)
+        }
+        input.addEventListener('cancel', () => resolve({}), { once: true })
+        input.click()
+    })
+}
+
+/* Toolbar Upload: pick a sketch from disk, compile it once through the
+   local service, and flash it. If a MicroPython device is connected it is
+   sent into its bootloader automatically (no terminal command to type);
+   the local service then writes the UF2 to the BOOTSEL drive directly, so
+   no folder picker is involved either. The picker/download path in
+   flashCompiledCpp remains as the fallback when no drive is found. */
+export async function uploadLocalSketch() {
+    const fqbn = getSetting('cpp-board')
+    if (!fqbn) {
+        toastr.warning('Select a C++ board in Settings first')
+        return
+    }
+    const url = resolveCompileUrl()
+    if (!url) {
+        toastr.error('compile service not configured')
+        writeCppLog('compile service not configured')
+        return
+    }
+    if (cppCompiling) {
+        toastr.info('C++ compile already in progress')
+        return
+    }
+    let files
+    try {
+        files = await pickLocalSketchFiles()
+    } catch (err) {
+        if (!err || err.name !== 'AbortError') {
+            report('Cannot open sketch files', err)
+        }
+        return
+    }
+    if (!files || !Object.keys(files).length) return
+
+    cppCompiling = true
+    let result
+    try {
+        if (term) term.write(`Compiling ${Object.keys(files).join(', ')}...\r\n`)
+        result = await compileCpp({ url, files, fqbn })
+        writeCppLog(result.log)
+        if (!result.ok) cppCompileFailedToast(result)
+    } finally {
+        cppCompiling = false
+    }
+    if (!result || !result.ok) return
+
+    if (portReady()) {
+        toastr.info('Sending board to bootloader...')
+        try { await reboot('bootloader') } catch (_err) { /* port already gone (expected once in BOOTSEL) */ }
+        await sleep(2000)
+        try { await disconnectDevice() } catch (_err) { /* already disconnected by the reboot */ }
+    }
+
+    const flash = await flashUf2({ url, uf2Bytes: result.uf2Bytes })
+    if (flash.ok) {
+        analytics.track('C++ Flashed')
+        toastr.success(`Flashed ${result.filename} to the ${flash.drive || 'RP2350'} drive`)
+        return
+    }
+    if (flash.error !== 'no_bootloader_drive') writeCppLog(flash.log)
+    toastr.warning('No RP2350 BOOTSEL drive found - hold BOOTSEL while replugging the board, then pick the drive')
+    await flashCompiledCpp(result)
 }
 
 /* Arduino's "Verify": checks the open Python file without touching the device */

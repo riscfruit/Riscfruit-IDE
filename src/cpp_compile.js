@@ -186,3 +186,69 @@ export async function compileCpp({ url, files, fqbn, fetchImpl } = {}) {
         log: body.log || '',
     }
 }
+
+/* Bytes to base64, chunked so a UF2-sized input cannot overflow the call
+   stack the way String.fromCharCode(...bytes) would. */
+export function encodeBase64(bytes) {
+    let binary = ''
+    const CHUNK = 0x8000
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK))
+    }
+    return btoa(binary)
+}
+
+/* The flash endpoint lives next to the compile endpoint on the same service. */
+export function flashUrlFor(compileUrl) {
+    if (!compileUrl) return null
+    return String(compileUrl).endsWith('/compile')
+        ? String(compileUrl).slice(0, -'/compile'.length) + '/flash-bootloader'
+        : String(compileUrl)
+}
+
+/*
+ * Asks the local compile service to write a compiled UF2 to a mounted
+ * RP2350 BOOTSEL drive on the machine running the service. Resolves to the
+ * service's {ok, ...} shape; {error: 'no_bootloader_drive'} when the board
+ * is not in BOOTSEL mode, which the caller falls back from.
+ */
+export async function flashUf2({ url, uf2Bytes, fetchImpl } = {}) {
+    const flashUrl = flashUrlFor(url)
+    if (!flashUrl) {
+        return { ok: false, error: 'compile service not configured', log: 'compile service not configured' }
+    }
+    if (!uf2Bytes || !uf2Bytes.length) {
+        return { ok: false, error: 'invalid_request', log: 'No UF2 bytes to flash' }
+    }
+    const doFetch = fetchImpl || globalThis.fetch
+    if (typeof doFetch !== 'function') {
+        return { ok: false, error: 'compile service not configured', log: 'compile service not configured' }
+    }
+    let response
+    try {
+        response = await doFetch(flashUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ uf2: encodeBase64(uf2Bytes) }),
+        })
+    } catch (err) {
+        return { ok: false, error: 'network_error', log: (err && err.message) || String(err) }
+    }
+    let body = null
+    try {
+        body = JSON.parse(await response.text())
+    } catch (_err) {
+        // Not JSON: reported below from the status alone
+    }
+    if (!body || typeof body !== 'object') {
+        return {
+            ok: false,
+            error: response.ok ? 'invalid_response' : 'http_error',
+            log: `Compile service answered HTTP ${response.status ?? 'unknown'} without a JSON body`,
+        }
+    }
+    if (body.ok !== true || !response.ok) {
+        return { ok: false, error: body.error || 'flash_failed', log: body.log || '' }
+    }
+    return { ok: true, filename: body.filename || 'sketch.ino.uf2', size: body.size, drive: body.drive }
+}

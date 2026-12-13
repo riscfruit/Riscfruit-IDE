@@ -11,6 +11,7 @@
 import { assert } from 'chai'
 import {
     CPP_FQBNS, isCppFile, isCppFqbn, resolveCompileUrl, decodeBase64, compileCpp,
+    encodeBase64, flashUrlFor, flashUf2,
 } from '../../src/cpp_compile.js'
 
 const RISCV_FQBN = 'rp2040:rp2040:generic_rp2350:arch=riscv,flash=2097152_0'
@@ -98,6 +99,47 @@ describe('C++ compile client', () => {
 
         it('rejects characters outside the alphabet', () => {
             assert.throws(() => decodeBase64('aGVsbG8*'), /Invalid base64/)
+        })
+
+        it('encodeBase64 round-trips through decodeBase64', () => {
+            for (const len of [0, 1, 2, 3, 100, 350 * 1024]) {
+                const data = Uint8Array.from({ length: len }, (_, i) => (i * 13 + (i >> 7)) & 0xff)
+                bytesEqual(decodeBase64(encodeBase64(data)), data)
+            }
+        })
+    })
+
+    describe('flashUf2', () => {
+        it('derives the flash URL from the compile URL', () => {
+            assert.strictEqual(flashUrlFor('/compile'), '/flash-bootloader')
+            assert.strictEqual(flashUrlFor('https://example.com/compile'), 'https://example.com/flash-bootloader')
+            assert.isNull(flashUrlFor(null))
+            assert.isNull(flashUrlFor(''))
+        })
+
+        it('POSTs the UF2 and returns the drive result', async () => {
+            const uf2 = Uint8Array.from({ length: 512 }, (_, i) => i & 0xff)
+            const { fetchImpl, calls } = fakeFetch({ ok: true, filename: 'sketch.ino.uf2', size: 512, drive: 'RP2350' })
+            const result = await flashUf2({ url: '/compile', uf2Bytes: uf2, fetchImpl })
+            assert.deepStrictEqual(result, { ok: true, filename: 'sketch.ino.uf2', size: 512, drive: 'RP2350' })
+            assert.strictEqual(calls[0].url, '/flash-bootloader')
+            bytesEqual(decodeBase64(JSON.parse(calls[0].options.body).uf2), uf2)
+        })
+
+        it('passes a no_bootloader_drive answer through', async () => {
+            const { fetchImpl } = fakeFetch(
+                { ok: false, error: 'no_bootloader_drive', log: 'not in BOOTSEL\n' },
+                { status: 404 })
+            const result = await flashUf2({ url: '/compile', uf2Bytes: new Uint8Array([1, 2, 3]), fetchImpl })
+            assert.deepStrictEqual(result, { ok: false, error: 'no_bootloader_drive', log: 'not in BOOTSEL\n' })
+        })
+
+        it('refuses empty bytes without fetching', async () => {
+            const { fetchImpl, calls } = fakeFetch({ ok: true })
+            const result = await flashUf2({ url: '/compile', uf2Bytes: new Uint8Array(0), fetchImpl })
+            assert.isFalse(result.ok)
+            assert.strictEqual(result.error, 'invalid_request')
+            assert.strictEqual(calls.length, 0)
         })
     })
 
