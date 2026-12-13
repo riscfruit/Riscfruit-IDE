@@ -305,7 +305,7 @@ echo "Sketch uses 100 bytes"
     }
 
     const emptyRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'riscfruit-flash-empty-'))
-    const noDriveCtx = await startServer(okStub, undefined, { driveRoots: [emptyRoot] })
+    const noDriveCtx = await startServer(okStub, undefined, { driveRoots: [emptyRoot], autoMount: false })
     try {
         await test('flash without a drive is a clean 404', async () => {
             const res = await postFlash(noDriveCtx.port, { uf2: fakeUf2().toString('base64') })

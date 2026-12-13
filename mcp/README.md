@@ -138,7 +138,9 @@ rejected, the FQBN must be on a server-side allowlist, and only one compile
 runs at a time. Any *local* origin is trusted and sketches compile
 unsandboxed with your own `arduino-cli`, so this handler is not a remotely
 deployable backend as-is — a hosted deployment needs its own auth and
-sandboxing in front of it.
+sandboxing in front of it. The companion `POST /flash-bootloader` writes a
+compiled UF2 to a mounted RP2350 BOOTSEL drive; on Linux, if no such drive is
+mounted, it first asks `udisksctl` to mount the partition labelled `RP2350`.
 
 | Environment variable | Default | Purpose |
 |---|---|---|

@@ -2,7 +2,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import crypto from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { spawn, execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
 
 export const COMPILE_FQBNS = [
     'rp2040:rp2040:generic_rp2350:arch=riscv,flash=2097152_0',
@@ -170,6 +173,7 @@ export class CompileBridge {
             || path.join(os.tmpdir(), 'riscfruit-compile-cache')
         this.driveRoots = options.driveRoots
             || ['/run/media', '/media', '/mnt']
+        this.autoMount = options.autoMount !== false
         this.busy = false
         this.child = null
     }
@@ -211,6 +215,41 @@ export class CompileBridge {
             await fs.promises.writeFile(path.join(this.cacheDir, `${key}.uf2`), uf2)
             await fs.promises.writeFile(path.join(this.cacheDir, `${key}.log`), log)
         } catch {}
+    }
+
+    // A BOOTSEL drive the OS has not auto-mounted is invisible to the
+    // folder scan above. On Linux, ask udisks to mount the partition
+    // labelled RP2350 (if any) and let the caller scan again. Best-effort:
+    // any failure just leaves the existing no_bootloader_drive answer.
+    async _tryMountBootloaderDrive() {
+        let parsed
+        try {
+            const { stdout } = await execFileAsync(
+                'lsblk', ['--json', '-o', 'NAME,LABEL,MOUNTPOINTS'], { timeout: 10000 },
+            )
+            parsed = JSON.parse(stdout)
+        } catch {
+            return
+        }
+        const partitions = []
+        const walk = (devices) => {
+            for (const dev of devices || []) {
+                if (dev.label === 'RP2350' && !dev.mountpoints?.some(Boolean)) {
+                    partitions.push(dev.name)
+                }
+                walk(dev.children)
+            }
+        }
+        walk(parsed.blockdevices)
+        for (const name of partitions) {
+            try {
+                await execFileAsync(
+                    'udisksctl',
+                    ['mount', '--block-device', path.join('/dev', name), '--no-user-interaction'],
+                    { timeout: 15000 },
+                )
+            } catch {}
+        }
     }
 
     _killChild(signal) {
@@ -411,7 +450,11 @@ export class CompileBridge {
         }
 
         try {
-            const dir = await findBootloaderDrive(this.driveRoots)
+            let dir = await findBootloaderDrive(this.driveRoots)
+            if (!dir && this.autoMount) {
+                await this._tryMountBootloaderDrive()
+                dir = await findBootloaderDrive(this.driveRoots)
+            }
             if (!dir) {
                 return sendJson(res, 404, {
                     ok: false, error: 'no_bootloader_drive',
