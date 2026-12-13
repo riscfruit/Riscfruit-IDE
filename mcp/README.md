@@ -138,9 +138,18 @@ rejected, the FQBN must be on a server-side allowlist, and only one compile
 runs at a time. Any *local* origin is trusted and sketches compile
 unsandboxed with your own `arduino-cli`, so this handler is not a remotely
 deployable backend as-is — a hosted deployment needs its own auth and
-sandboxing in front of it. The companion `POST /flash-bootloader` writes a
+sandboxing in front of it. "Local" means any local process on this machine
+(any localhost origin, or a request with no `Origin`/`Host` at all) — run
+this only on a single-user/trusted machine. The companion `POST /flash-bootloader` writes a
 compiled UF2 to a mounted RP2350 BOOTSEL drive; on Linux, if no such drive is
-mounted, it first asks `udisksctl` to mount the partition labelled `RP2350`.
+mounted, it first asks `udisksctl` to mount the partition labelled `RP2350`
+(drive discovery uses Linux mount roots — on macOS/Windows the IDE falls back
+to its folder-picker/download path). Successful compiles are cached on disk
+keyed by compiler/library fingerprints plus sketch contents; clear
+`/tmp/riscfruit-compile-cache` if a result ever looks stale. The endpoint
+tests in `test/compile.js` are manual-only (run `node test/compile.js` here
+after `npm install` in this directory; they are not part of the root
+`pr-test.yml` gate, which does not install `mcp/` deps).
 
 | Environment variable | Default | Purpose |
 |---|---|---|

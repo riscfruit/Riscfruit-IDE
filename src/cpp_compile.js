@@ -198,12 +198,13 @@ export function encodeBase64(bytes) {
     return btoa(binary)
 }
 
-/* The flash endpoint lives next to the compile endpoint on the same service. */
+/* The flash endpoint lives next to the compile endpoint on the same service.
+   Anything not ending in /compile has no defined flash counterpart, so it
+   resolves to null (callers fall back to the picker/download path) rather
+   than POSTing a UF2 at whatever the compile URL happened to be. */
 export function flashUrlFor(compileUrl) {
-    if (!compileUrl) return null
-    return String(compileUrl).endsWith('/compile')
-        ? String(compileUrl).slice(0, -'/compile'.length) + '/flash-bootloader'
-        : String(compileUrl)
+    if (!compileUrl || !String(compileUrl).endsWith('/compile')) return null
+    return String(compileUrl).slice(0, -'/compile'.length) + '/flash-bootloader'
 }
 
 /*

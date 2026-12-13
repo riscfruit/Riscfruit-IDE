@@ -34,10 +34,24 @@ function sendJson(res, status, body, extraHeaders = {}) {
 
 function hostnameOf(value, fallback) {
     try {
-        return new URL(value).hostname
+        // URL.hostname keeps the brackets on IPv6 literals ("[::1]")
+        return new URL(value).hostname.replace(/^\[(.*)\]$/, '$1')
     } catch {
         return fallback
     }
+}
+
+// Structural UF2 check: whole 512-byte blocks, UF2 start/end magics in
+// every block. Used for cache entries and flash payloads so a truncated
+// or corrupt image is never served or written to a board.
+export function validateUf2Buffer(buf) {
+    if (!buf || buf.length < 512 || buf.length % 512 !== 0) return false
+    for (let off = 0; off < buf.length; off += 512) {
+        if (buf.readUInt32LE(off) !== 0x0a324655) return false
+        if (buf.readUInt32LE(off + 4) !== 0x9e5d5157) return false
+        if (buf.readUInt32LE(off + 508) !== 0x0ab16f30) return false
+    }
+    return true
 }
 
 function isLocalRequest(req) {
@@ -108,6 +122,7 @@ function readBody(req, maxBytes = MAX_BODY_BYTES) {
     return new Promise((resolve, reject) => {
         const chunks = []
         let total = 0
+        const idleTimer = setTimeout(() => req.destroy(), 30000)
         req.on('data', (chunk) => {
             total += chunk.length
             if (total > maxBytes) {
@@ -117,8 +132,14 @@ function readBody(req, maxBytes = MAX_BODY_BYTES) {
             }
             chunks.push(chunk)
         })
-        req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-        req.on('error', reject)
+        req.on('end', () => {
+            clearTimeout(idleTimer)
+            resolve(Buffer.concat(chunks).toString('utf8'))
+        })
+        req.on('error', (err) => {
+            clearTimeout(idleTimer)
+            reject(err)
+        })
     })
 }
 
@@ -175,16 +196,70 @@ export class CompileBridge {
             || ['/run/media', '/media', '/mnt']
         this.autoMount = options.autoMount !== false
         this.busy = false
+        this.flashBusy = false
         this.child = null
     }
 
-    _cacheKey(request) {
+    async _statFingerprint(filePath) {
+        try {
+            const st = await fs.promises.stat(filePath)
+            return `${filePath}:${st.size}:${st.mtimeMs}`
+        } catch {
+            return `${filePath}:missing`
+        }
+    }
+
+    // Fingerprint of the toolchain inputs that affect the output bytes:
+    // the compiler binary itself, every file under an optional libraries
+    // dir (path/size/mtime), and the installed rp2040 core directory.
+    // Editing a library or updating the core therefore misses the cache
+    // instead of silently returning stale firmware.
+    async _toolchainFingerprint() {
+        const parts = []
+        let binPath = this.bin
+        if (!binPath.includes('/')) {
+            for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+                const candidate = path.join(dir, binPath)
+                try {
+                    await fs.promises.access(candidate, fs.constants.X_OK)
+                    binPath = candidate
+                    break
+                } catch {}
+            }
+        }
+        parts.push(await this._statFingerprint(binPath))
+        const coreDir = path.join(
+            os.homedir(), '.arduino15', 'packages', 'rp2040', 'hardware', 'rp2040',
+        )
+        parts.push(await this._statFingerprint(coreDir))
+        if (this.libraries) {
+            const files = []
+            const walk = async (dir) => {
+                let entries
+                try {
+                    entries = await fs.promises.readdir(dir, { withFileTypes: true })
+                } catch {
+                    files.push(`${dir}:missing`)
+                    return
+                }
+                entries.sort((a, b) => a.name.localeCompare(b.name))
+                for (const entry of entries) {
+                    const child = path.join(dir, entry.name)
+                    if (entry.isDirectory()) await walk(child)
+                    else if (entry.isFile()) files.push(await this._statFingerprint(child))
+                }
+            }
+            await walk(this.libraries)
+            parts.push(...files)
+        }
+        return parts.join('\n')
+    }
+
+    async _cacheKey(request) {
         const hash = crypto.createHash('sha256')
-        hash.update(this.bin)
+        hash.update(await this._toolchainFingerprint())
         hash.update('\0')
         hash.update(request.fqbn)
-        hash.update('\0')
-        hash.update(this.libraries || '')
         const sorted = [...request.files].sort((a, b) => a.name.localeCompare(b.name))
         for (const file of sorted) {
             hash.update('\0')
@@ -198,7 +273,7 @@ export class CompileBridge {
     async _readCache(key) {
         try {
             const uf2 = await fs.promises.readFile(path.join(this.cacheDir, `${key}.uf2`))
-            if (!uf2.length) return null
+            if (!validateUf2Buffer(uf2)) return null
             let log = ''
             try {
                 log = await fs.promises.readFile(path.join(this.cacheDir, `${key}.log`), 'utf8')
@@ -212,8 +287,15 @@ export class CompileBridge {
     async _writeCache(key, uf2, log) {
         try {
             await fs.promises.mkdir(this.cacheDir, { recursive: true })
-            await fs.promises.writeFile(path.join(this.cacheDir, `${key}.uf2`), uf2)
-            await fs.promises.writeFile(path.join(this.cacheDir, `${key}.log`), log)
+            const suffix = `.tmp-${process.pid}-${Date.now()}`
+            const uf2Tmp = path.join(this.cacheDir, `${key}.uf2${suffix}`)
+            const logTmp = path.join(this.cacheDir, `${key}.log${suffix}`)
+            await fs.promises.writeFile(uf2Tmp, uf2)
+            await fs.promises.writeFile(logTmp, log)
+            await fs.promises.rename(logTmp, path.join(this.cacheDir, `${key}.log`))
+            // The .uf2 lands last (atomic rename): its presence in the
+            // cache always means a complete entry.
+            await fs.promises.rename(uf2Tmp, path.join(this.cacheDir, `${key}.uf2`))
         } catch {}
     }
 
@@ -313,7 +395,7 @@ export class CompileBridge {
 
         // Result cache: the same sketch compiled twice (Verify, then Run)
         // is the common case, and a cold compile takes about a minute.
-        const cacheKey = this._cacheKey(request)
+        const cacheKey = await this._cacheKey(request)
         const cached = await this._readCache(cacheKey)
         if (cached) {
             console.error(`[ViperIDE MCP] compile cache hit: ${request.fqbn}`)
@@ -441,14 +523,16 @@ export class CompileBridge {
                 ok: false, error: 'invalid_request', log: 'uf2 must be a base64 UF2 image',
             })
         }
-        const magic0 = uf2.readUInt32LE(0)
-        const magic1 = uf2.readUInt32LE(4)
-        if (magic0 !== 0x0a324655 || magic1 !== 0x9e5d5157) {
+        if (!validateUf2Buffer(uf2)) {
             return sendJson(res, 400, {
-                ok: false, error: 'invalid_request', log: 'data does not start with UF2 magic',
+                ok: false, error: 'invalid_request', log: 'data is not a structurally valid UF2 image',
             })
         }
 
+        if (this.flashBusy) {
+            return sendJson(res, 429, { ok: false, error: 'busy' })
+        }
+        this.flashBusy = true
         try {
             let dir = await findBootloaderDrive(this.driveRoots)
             if (!dir && this.autoMount) {
@@ -480,6 +564,8 @@ export class CompileBridge {
             return sendJson(res, 500, {
                 ok: false, error: 'internal', log: String((err && err.message) || err),
             })
+        } finally {
+            this.flashBusy = false
         }
     }
 
@@ -502,10 +588,19 @@ export class CompileBridge {
             this.child = child
 
             let killTimer = null
+            // Capture the child here: stop() nulls this.child, which must
+            // not disarm the SIGTERM->SIGKILL escalation below.
+            const killGroup = (signal) => {
+                try {
+                    process.kill(-child.pid, signal)
+                } catch {
+                    try { child.kill(signal) } catch {}
+                }
+            }
             const timer = setTimeout(() => {
                 timedOut = true
-                this._killChild('SIGTERM')
-                killTimer = setTimeout(() => this._killChild('SIGKILL'), 5000)
+                killGroup('SIGTERM')
+                killTimer = setTimeout(() => killGroup('SIGKILL'), 5000)
             }, this.timeoutMs)
 
             const done = (result) => {

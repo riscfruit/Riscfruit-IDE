@@ -22,7 +22,7 @@ import { FitAddon } from '@xterm/addon-fit'
 import { isStandalonePWA } from 'is-standalone-pwa';
 import { addUpdateHandler, createNewEditor, getEditorFromElement } from './editor.js'
 import { isCppFile, compileCpp, resolveCompileUrl, flashUf2 } from './cpp_compile.js'
-import { hasDirectoryPicker, pickDrive, writeFileToDrive, parseInfoUf2 } from './flasher/drive.js'
+import { hasDirectoryPicker, pickDrive, writeFileToDrive } from './flasher/drive.js'
 import { displayOpenFile, createTab, getTabFileName, getTabEditorElement } from './editor_tabs.js'
 import { serial as webSerialPolyfill } from 'web-serial-polyfill'
 import { WebSerial, WebBluetooth, WebSocketREPL, WebRTCTransport } from './transports/index.js'
@@ -1378,14 +1378,19 @@ async function collectCppSketchFiles() {
     const files = { [mainName]: editor.state.doc.toString() }
 
     const siblingPaths = new Set()
+    const skippedIno = []
     const consider = (path) => {
         if (typeof path !== 'string' || !path) return
         if (parentDir(path) !== dir) return
         if (!isCppFile(path)) return
         if (splitPath(path)[1] === mainName) return
         // The compile service requires exactly one .ino (the main file,
-        // already added above); other .ino tabs would be rejected.
-        if (splitPath(path)[1].toLowerCase().endsWith('.ino')) return
+        // already added above); other .ino tabs would be rejected, so
+        // they are skipped here and reported by name below.
+        if (splitPath(path)[1].toLowerCase().endsWith('.ino')) {
+            skippedIno.push(splitPath(path)[1])
+            return
+        }
         siblingPaths.add(path)
     }
     const walkTree = (nodes) => {
@@ -1415,24 +1420,32 @@ async function collectCppSketchFiles() {
         unread.push(path)
     }
     if (unread.length && portReady()) {
-        await withRawMode(port, async (raw) => {
-            for (const path of unread) {
-                const name = splitPath(path)[1]
-                if (name in files) continue
-                try {
-                    const text = decodeText(await fsCache.readFile(raw, path))
-                    if (text !== null) { files[name] = text }
-                } catch (_err) {
-                    // Counted as unread below and reported by name
+        try {
+            await withRawMode(port, async (raw) => {
+                for (const path of unread) {
+                    const name = splitPath(path)[1]
+                    if (name in files) continue
+                    try {
+                        const text = decodeText(await fsCache.readFile(raw, path))
+                        if (text !== null) { files[name] = text }
+                    } catch (_err) {
+                        // Counted as unread below and reported by name
+                    }
                 }
-            }
-        })
+            })
+        } catch (err) {
+            writeCppLog(`Could not read all sibling files from the device: ${(err && err.message) || err}\n`)
+        }
     }
     const skipped = unread
         .map((path) => splitPath(path)[1])
         .filter((name) => !(name in files))
     if (skipped.length) {
         writeCppLog(`Skipped unread sketch files: ${skipped.join(', ')}\n`)
+    }
+    const skippedInoNames = [...new Set(skippedIno)]
+    if (skippedInoNames.length) {
+        writeCppLog(`Skipped non-main .ino files (the compile service requires exactly one .ino): ${skippedInoNames.join(', ')}\n`)
     }
     return files
 }
@@ -1476,6 +1489,11 @@ async function compileCurrentCppInner() {
     }
     if (term) term.write(`Compiling ${editorFn}...\r\n`)
     const files = await collectCppSketchFiles()
+    if (!Object.keys(files).some((name) => name.toLowerCase().endsWith('.ino'))) {
+        toastr.warning('Open the sketch main .ino file to compile')
+        writeCppLog('No .ino file to compile: open the sketch main .ino file (exactly one .ino per sketch)')
+        return null
+    }
     const result = await compileCpp({ url, files, fqbn })
     writeCppLog(result.log)
     if (!result.ok) cppCompileFailedToast(result)
@@ -1502,16 +1520,7 @@ function downloadUf2Bytes(filename, bytes) {
 async function flashCompiledCpp(result) {
     if (hasDirectoryPicker()) {
         try {
-            const { dir, info: pickedInfo } = await pickDrive()
-            let info = pickedInfo
-            if (!info) {
-                try {
-                    const fh = await dir.getFileHandle('INFO_UF2.TXT')
-                    info = parseInfoUf2(await (await fh.getFile()).text())
-                } catch (_err) {
-                    info = null
-                }
-            }
+            const { dir, info } = await pickDrive()
             const model = (info && info.model) || ''
             const boardId = (info && info.boardId) || ''
             if (!/RP2|RP2350|Raspberry Pi/i.test(`${model} ${boardId}`)) {
@@ -1525,10 +1534,9 @@ async function flashCompiledCpp(result) {
             toastr.success(`Flashed ${result.filename}`)
             return
         } catch (err) {
-            if (!err || err.name !== 'AbortError') {
-                report('Cannot flash to the picked drive, downloading the UF2 instead', err)
-            }
-            // The pick was cancelled (or failed): fall through to the download
+            if (err && err.name === 'AbortError') return
+            report('Cannot flash to the picked drive, downloading the UF2 instead', err)
+            // Fall through to the download
         }
     }
     const name = downloadUf2Bytes(result.filename, result.uf2Bytes)
@@ -1624,6 +1632,13 @@ export async function uploadLocalSketch() {
     }
     if (!files || !Object.keys(files).length) return
 
+    // Re-check after the picker: a compile may have started (Verify/Run)
+    // while the picker was open. Check+set here are synchronous, so this
+    // is race-free; the flag is never held across the picker await.
+    if (cppCompiling) {
+        toastr.info('C++ compile already in progress')
+        return
+    }
     cppCompiling = true
     let result
     try {
@@ -1643,14 +1658,37 @@ export async function uploadLocalSketch() {
         try { await disconnectDevice() } catch (_err) { /* already disconnected by the reboot */ }
     }
 
-    const flash = await flashUf2({ url, uf2Bytes: result.uf2Bytes })
-    if (flash.ok) {
-        analytics.track('C++ Flashed')
-        toastr.success(`Flashed ${result.filename} to the ${flash.drive || 'RP2350'} drive`)
-        return
+    // Direct flashing only makes sense when the compile service runs on
+    // this machine (same-origin MCP, or a loopback backend URL): a remote
+    // backend cannot write to a drive plugged into this computer, and
+    // asking it to would flash nothing (or the wrong machine's drive).
+    let localFlashUrl = null
+    try {
+        const resolved = new URL(url, window.location.origin)
+        if (['localhost', '127.0.0.1', '::1', '[::1]'].includes(resolved.hostname)) {
+            localFlashUrl = url
+        }
+    } catch (_err) { /* unparseable URL: not a local backend */ }
+    if (localFlashUrl) {
+        let flash = null
+        for (let attempt = 0; attempt < 3; attempt++) {
+            flash = await flashUf2({ url: localFlashUrl, uf2Bytes: result.uf2Bytes })
+            if (flash.ok || flash.error !== 'no_bootloader_drive') break
+            if (attempt < 2) await sleep(1000)
+        }
+        if (flash.ok) {
+            analytics.track('C++ Flashed')
+            toastr.success(`Flashed ${result.filename} to the ${flash.drive || 'RP2350'} drive`)
+            return
+        }
+        if (flash.error === 'no_bootloader_drive') {
+            writeCppLog(flash.log)
+            toastr.warning('No RP2350 BOOTSEL drive found - hold BOOTSEL while replugging the board, then pick the drive')
+        } else {
+            writeCppLog(flash.log)
+            toastr.warning('Direct flash failed - see Terminal for details, falling back to picking the drive')
+        }
     }
-    if (flash.error !== 'no_bootloader_drive') writeCppLog(flash.log)
-    toastr.warning('No RP2350 BOOTSEL drive found - hold BOOTSEL while replugging the board, then pick the drive')
     await flashCompiledCpp(result)
 }
 

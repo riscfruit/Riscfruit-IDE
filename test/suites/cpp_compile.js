@@ -9,6 +9,7 @@
  */
 
 import { assert } from 'chai'
+import fs from 'node:fs'
 import {
     CPP_FQBNS, isCppFile, isCppFqbn, resolveCompileUrl, decodeBase64, compileCpp,
     encodeBase64, flashUrlFor, flashUf2,
@@ -60,6 +61,13 @@ describe('C++ compile client', () => {
                 { id: 'rp2350-riscv', label: 'RP2350 (RISC-V)', fqbn: RISCV_FQBN },
                 { id: 'rp2350-arm', label: 'RP2350 (ARM)', fqbn: ARM_FQBN },
             ])
+        })
+
+        it('matches the settings select options in ide.html', () => {
+            const html = fs.readFileSync(new URL('../../src/ide.html', import.meta.url), 'utf8')
+            for (const board of CPP_FQBNS) {
+                assert.include(html, `value="${board.fqbn}"`, board.fqbn)
+            }
         })
 
         it('is what the settings select offers, and nothing else is a C++ fqbn', () => {
@@ -115,6 +123,8 @@ describe('C++ compile client', () => {
             assert.strictEqual(flashUrlFor('https://example.com/compile'), 'https://example.com/flash-bootloader')
             assert.isNull(flashUrlFor(null))
             assert.isNull(flashUrlFor(''))
+            assert.isNull(flashUrlFor('https://example.com/custom'))
+            assert.isNull(flashUrlFor('https://example.com/compile/'))
         })
 
         it('POSTs the UF2 and returns the drive result', async () => {

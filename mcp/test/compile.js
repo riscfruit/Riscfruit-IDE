@@ -16,6 +16,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { IDEServer } from '../src/ide-server.js'
+import { COMPILE_FQBNS } from '../src/compile.js'
+import { CPP_FQBNS } from '../../src/cpp_compile.js'
 
 let passed = 0
 let failed = 0
@@ -89,8 +91,12 @@ function fakeUf2() {
     const buf = Buffer.alloc(512, 0x41)
     buf.writeUInt32LE(0x0a324655, 0)
     buf.writeUInt32LE(0x9e5d5157, 4)
+    buf.writeUInt32LE(0x0ab16f30, 508)
     return buf
 }
+
+// Shell snippet emitting the same 512-byte valid UF2 block as fakeUf2().
+const FAKE_UF2_SHELL = `{ printf 'UF2\\n\\127Q\\135\\236'; head -c 500 /dev/zero | tr '\\0' 'A'; printf '\\060\\157\\261\\012'; } > "$out/sketch.ino.uf2"`
 
 async function stopServer({ server, buildDir }) {
     await server.stop()
@@ -105,7 +111,7 @@ while [ $# -gt 0 ]; do
   case "$1" in --output-dir) out="$2"; shift 2 ;; *) shift ;; esac
 done
 mkdir -p "$out"
-printf 'UF2FAKEBYTES' > "$out/sketch.ino.uf2"
+${FAKE_UF2_SHELL}
 echo "Sketch uses 100 bytes"
 `)
 
@@ -122,6 +128,13 @@ const sketch = { files: { 'sketch.ino': 'void setup() {}\nvoid loop() {}\n' } }
 
 console.log('compile endpoint tests:')
 
+await test('frontend and backend FQBN lists agree', async () => {
+    assert(
+        JSON.stringify(CPP_FQBNS.map((b) => b.fqbn)) === JSON.stringify(COMPILE_FQBNS),
+        `frontend ${CPP_FQBNS.map((b) => b.fqbn)} != backend ${COMPILE_FQBNS}`,
+    )
+})
+
 {
     const ctx = await startServer(okStub)
     try {
@@ -131,7 +144,7 @@ console.log('compile endpoint tests:')
             assert(res.json.ok === true, `body ${res.text}`)
             assert(res.json.filename === 'sketch.ino.uf2', 'filename')
             assert(
-                Buffer.from(res.json.uf2, 'base64').toString() === 'UF2FAKEBYTES',
+                Buffer.from(res.json.uf2, 'base64').equals(fakeUf2()),
                 'uf2 bytes',
             )
             assert(res.json.log.includes('Sketch uses 100 bytes'), 'log passthrough')
@@ -229,6 +242,30 @@ console.log('compile endpoint tests:')
         await stopServer(slowCtx)
     }
 
+    const missingCtx = await startServer('/nonexistent/arduino-cli-riscfruit-test')
+    try {
+        await test('missing compiler binary is a 503', async () => {
+            const res = await post(missingCtx.port, sketch)
+            assert(res.status === 503 && res.json.error === 'compiler_unavailable', res.text)
+        })
+    } finally {
+        await stopServer(missingCtx)
+    }
+
+    const busyCtx = await startServer(sleepStub, 1500)
+    try {
+        await test('concurrent compile gets 429 busy', async () => {
+            const first = post(busyCtx.port, sketch)
+            await new Promise((r) => setTimeout(r, 300))
+            const res = await post(busyCtx.port, sketch)
+            assert(res.status === 429 && res.json.error === 'busy', res.text)
+            const firstRes = await first
+            assert(firstRes.json.ok === false && firstRes.json.error === 'timeout', firstRes.text)
+        })
+    } finally {
+        await stopServer(busyCtx)
+    }
+
     const badTmpCtx = await startServer(okStub)
     try {
         await test('temp-dir failure is a 500, not a hang', async () => {
@@ -256,7 +293,7 @@ while [ $# -gt 0 ]; do
   case "$1" in --output-dir) out="$2"; shift 2 ;; *) shift ;; esac
 done
 mkdir -p "$out"
-printf 'UF2FAKEBYTES' > "$out/sketch.ino.uf2"
+${FAKE_UF2_SHELL}
 echo "Sketch uses 100 bytes"
 `)
     const cacheCtx = await startServer(countStub)

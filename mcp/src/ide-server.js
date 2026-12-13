@@ -29,7 +29,15 @@ export class IDEServer {
         this.compileBridge = new CompileBridge(options.compile || {})
 
         this.httpServer = http.createServer((req, res) => {
-            this._handleRequest(req, res)
+            this._handleRequest(req, res).catch((err) => {
+                console.error('[ViperIDE MCP] request error:', err)
+                if (!res.headersSent) {
+                    try {
+                        res.writeHead(500, { 'Content-Type': 'text/plain' })
+                        res.end('Internal error')
+                    } catch {}
+                }
+            })
         })
 
         this.wss = new WebSocketServer({ noServer: true })
