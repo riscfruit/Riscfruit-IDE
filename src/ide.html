@@ -99,6 +99,7 @@
                     <div><a href="#" onclick="app.pyMinify()" id="py-minify">🤏 Minify current file</a></div>
                     <div><a href="#" onclick="app.saveAndCompile()" id="py-save-compile">🛠️ Save &amp; compile to .mpy</a></div>
                     <div><a href="#" onclick="app.showDisassembly()" id="py-disassemble">🔍 Show disassembly</a></div>
+                    <div><a href="#" onclick="app.downloadCompiledUf2()" id="cpp-compile-download"><i class="fa-solid fa-download fa-fw"></i> <span id="cpp-compile-download-label">Download compiled .uf2</span></a></div>
                 </div>
             </div>
             <div id="menu-settings" class="tab-content">
@@ -116,6 +117,15 @@
                     <div><input type="checkbox" id="auto-soft-reset" checked/><label for="auto-soft-reset">Soft-reset before run</label></div>
                     <div class="title-lines" id="menu-line-pkg-mgr">package manager</div>
                     <div><input type="checkbox" id="install-package-source"/><label for="install-package-source">Prefer installing sources (.py)</label></div>
+                    <div class="title-lines" id="menu-line-cpp">C++</div>
+                    <div class="space-between">
+                        <label for="cpp-board">C++ board:</label>
+                        <select id="cpp-board">
+                            <option value="">Not set</option>
+                            <option value="rp2040:rp2040:generic_rp2350:arch=riscv,flash=2097152_0">RP2350 (RISC-V)</option>
+                            <option value="rp2040:rp2040:generic_rp2350:arch=arm,flash=2097152_0">RP2350 (ARM)</option>
+                        </select>
+                    </div>
                     <div class="title-lines" id="menu-line-other">other</div>
                     <div class="space-between">
                         <label for="lang">Language:</label>

@@ -16,6 +16,7 @@ const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'))
 // default to the local development server.
 const BASE_URL = process.env.VIPER_IDE_BASE_URL || 'http://localhost:10001'
 const CORS_PROXY = process.env.CORS_PROXY || ''
+const COMPILE_BACKEND_URL = process.env.COMPILE_BACKEND_URL || ''
 
 const copyHtml = (src, dst) => {
   let data = fs.readFileSync(src, 'utf8').
@@ -98,6 +99,7 @@ const common = (args, name) => ({
         VIPER_IDE_BUILD:    Date.now(),
         VIPER_IDE_BASE_URL: '"' + BASE_URL + '"',
         CORS_PROXY_BLOB:    '"' + generateBlob(CORS_PROXY) + '"',
+        COMPILE_BACKEND_URL: '"' + COMPILE_BACKEND_URL + '"',
       }
     }),
     args.configDebug && sourcemaps(),

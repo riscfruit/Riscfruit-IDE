@@ -16,12 +16,14 @@ import { json as modeJSON, jsonParseLinter } from '@codemirror/lang-json'
 import { markdown as modeMD } from '@codemirror/lang-markdown'
 import { simpleMode } from '@codemirror/legacy-modes/mode/simple-mode'
 import { toml } from '@codemirror/legacy-modes/mode/toml'
+import { cpp } from '@codemirror/legacy-modes/mode/clike'
 import { monokaiInit } from '@uiw/codemirror-theme-monokai'
 import { tags } from '@lezer/highlight'
 import { linter } from '@codemirror/lint'
 import { highlightSelectionMatches } from '@codemirror/search'
 
 import { validatePython, getRuffWorkspace } from './python_utils.js'
+import { isCppFile } from './cpp_compile.js'
 
 /*
  * Highlight regexp matches, but only where they occur in comments
@@ -295,6 +297,8 @@ const modeMPY_DIS = StreamLanguage.define(simpleMode({
 
 const modeTOML = StreamLanguage.define(toml)
 
+const modeCPP = StreamLanguage.define(cpp)
+
 /*
  * mpy-cross linter
  */
@@ -433,6 +437,8 @@ export async function createNewEditor(editorElement, fn, content, options) {
         mode = [ modeTOML ]
     } else if (fn.endsWith('.md')) {
         mode = [ modeMD() ]
+    } else if (isCppFile(fn)) {
+        mode = [ modeCPP ]
     }
 
     if (wordWrap) {

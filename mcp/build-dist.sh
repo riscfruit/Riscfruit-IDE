@@ -31,7 +31,7 @@ rm -rf "$STAGING"
 mkdir -p "$STAGING/server"
 
 # Step 3: Copy server files
-for f in index.js ide-server.js bridge.js serial-bridge.js; do
+for f in index.js ide-server.js bridge.js compile.js serial-bridge.js; do
     cp "$SCRIPT_DIR/src/$f" "$STAGING/server/"
 done
 

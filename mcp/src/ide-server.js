@@ -2,6 +2,7 @@ import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
 import { WebSocketServer } from 'ws'
+import { CompileBridge } from './compile.js'
 
 const MIME_TYPES = {
     '.html': 'text/html; charset=utf-8',
@@ -18,13 +19,14 @@ const MIME_TYPES = {
 }
 
 export class IDEServer {
-    constructor(buildDir) {
+    constructor(buildDir, options = {}) {
         this.buildDir = path.resolve(buildDir)
         this.port = null
         this.onMessage = null
         this.onConnect = null
         this.onDisconnect = null
         this.serialBridge = null
+        this.compileBridge = new CompileBridge(options.compile || {})
 
         this.httpServer = http.createServer((req, res) => {
             this._handleRequest(req, res)
@@ -72,6 +74,7 @@ export class IDEServer {
     }
 
     async stop() {
+        this.compileBridge.stop()
         return new Promise((resolve) => {
             this.wss.close()
             this.httpServer.close(resolve)
@@ -88,6 +91,10 @@ export class IDEServer {
 
     async _handleRequest(req, res) {
         let urlPath = new URL(req.url, 'http://localhost').pathname
+        if (urlPath === '/compile') {
+            await this.compileBridge.handle(req, res)
+            return
+        }
         if (urlPath === '/') urlPath = '/index.html'
 
         const filePath = path.join(this.buildDir, urlPath)

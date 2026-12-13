@@ -126,3 +126,27 @@ node mcp/src/index.js
 ```
 
 The server picks a random port and opens the browser automatically.
+
+### C++ compile endpoint
+
+When the IDE is served by this server, it can compile C++ sketches by
+`POST /compile` (same-origin, JSON `{fqbn, files}` → `{ok, uf2, log, ...}`),
+using a locally installed `arduino-cli`. The sketch's main file must be its
+single `.ino` file, and the whole request must stay under 1 MiB. This
+endpoint is localhost-only: requests with a non-local `Origin` or `Host` are
+rejected, the FQBN must be on a server-side allowlist, and only one compile
+runs at a time. Any *local* origin is trusted and sketches compile
+unsandboxed with your own `arduino-cli`, so this handler is not a remotely
+deployable backend as-is — a hosted deployment needs its own auth and
+sandboxing in front of it.
+
+| Environment variable | Default | Purpose |
+|---|---|---|
+| `VIPERIDE_COMPILE_BIN` | `arduino-cli` | Compiler executable |
+| `VIPERIDE_COMPILE_TIMEOUT_MS` | `300000` | Compile timeout |
+| `VIPERIDE_COMPILE_LIBRARIES` | _(unset)_ | Extra `--libraries` directory passed to `arduino-cli compile` |
+
+Install the board core first, e.g.
+`arduino-cli core install rp2040:rp2040`. The hosted (GitHub Pages) build
+cannot compile C++ by itself; it needs a separately deployed backend at
+`COMPILE_BACKEND_URL` (see `.env.example` in the repository root).

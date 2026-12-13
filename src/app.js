@@ -21,6 +21,8 @@ import { FitAddon } from '@xterm/addon-fit'
 
 import { isStandalonePWA } from 'is-standalone-pwa';
 import { addUpdateHandler, createNewEditor, getEditorFromElement } from './editor.js'
+import { isCppFile, compileCpp, resolveCompileUrl } from './cpp_compile.js'
+import { hasDirectoryPicker, pickDrive, writeFileToDrive, parseInfoUf2 } from './flasher/drive.js'
 import { displayOpenFile, createTab, getTabFileName, getTabEditorElement } from './editor_tabs.js'
 import { serial as webSerialPolyfill } from 'web-serial-polyfill'
 import { WebSerial, WebBluetooth, WebSocketREPL, WebRTCTransport } from './transports/index.js'
@@ -1354,8 +1356,213 @@ export async function pyPrettify() {
     analytics.track('Run Ruff Format')
 }
 
+/*
+ * C++ sketches: compile the open file (with its same-folder siblings) through
+ * the compile service. Verify is compile-only and needs no device; Run then
+ * flashes the result to a picked bootloader drive, or downloads it instead.
+ */
+function writeCppLog(log) {
+    if (!log || !term) return
+    const text = String(log)
+    term.write(text.replace(/\r\n|\r|\n/g, '\r\n'))
+    if (!text.endsWith('\n')) term.write('\r\n')
+}
+
+/* Basename -> source for the open file and its same-folder C++ siblings.
+   An open tab's buffer wins, then bytes cached from the device, then - only
+   while a device is ready - a fresh read off it. Siblings whose text cannot
+   be had any of those ways are left out, and the compiler log says so. */
+async function collectCppSketchFiles() {
+    const dir = parentDir(editorFn)
+    const mainName = splitPath(editorFn)[1]
+    const files = { [mainName]: editor.state.doc.toString() }
+
+    const siblingPaths = new Set()
+    const consider = (path) => {
+        if (typeof path !== 'string' || !path) return
+        if (parentDir(path) !== dir) return
+        if (!isCppFile(path)) return
+        if (splitPath(path)[1] === mainName) return
+        // The compile service requires exactly one .ino (the main file,
+        // already added above); other .ino tabs would be rejected.
+        if (splitPath(path)[1].toLowerCase().endsWith('.ino')) return
+        siblingPaths.add(path)
+    }
+    const walkTree = (nodes) => {
+        for (const node of nodes || []) {
+            if ('content' in node) { walkTree(node.content) } else { consider(node.path) }
+        }
+    }
+    walkTree(lastFsTree)
+    for (const tab of QSA('#editor-tabs [data-fn]')) { consider(tab.dataset.fn) }
+    for (const path of openFiles) { consider(path) }
+
+    const unread = []
+    for (const path of siblingPaths) {
+        const name = splitPath(path)[1]
+        if (name in files) continue
+        const tabElement = getTabEditorElement(path)
+        const view = tabElement && getEditorFromElement(tabElement)
+        if (view) {
+            files[name] = view.state.doc.toString()
+            continue
+        }
+        const cached = fsCache.peek(path)
+        if (cached) {
+            const text = decodeText(cached)
+            if (text !== null) { files[name] = text; continue }
+        }
+        unread.push(path)
+    }
+    if (unread.length && portReady()) {
+        await withRawMode(port, async (raw) => {
+            for (const path of unread) {
+                const name = splitPath(path)[1]
+                if (name in files) continue
+                try {
+                    const text = decodeText(await fsCache.readFile(raw, path))
+                    if (text !== null) { files[name] = text }
+                } catch (_err) {
+                    // Counted as unread below and reported by name
+                }
+            }
+        })
+    }
+    const skipped = unread
+        .map((path) => splitPath(path)[1])
+        .filter((name) => !(name in files))
+    if (skipped.length) {
+        writeCppLog(`Skipped unread sketch files: ${skipped.join(', ')}\n`)
+    }
+    return files
+}
+
+let cppCompiling = false
+
+/* One compile at a time: Verify/Run/download all funnel through here, and
+   the service itself accepts only one compile (429) - say so ourselves
+   instead of letting a double-click surface as a bare "busy". */
+async function compileCurrentCpp() {
+    if (cppCompiling) {
+        toastr.info('C++ compile already in progress')
+        return null
+    }
+    cppCompiling = true
+    try {
+        return await compileCurrentCppInner()
+    } finally {
+        cppCompiling = false
+    }
+}
+
+/* Shared compile-only core of Verify, Run and the Tools download. Tells the
+   user (terminal log, plus a toast) whatever stopped the compile; returns the
+   compileCpp result, or null when it never got that far. */
+async function compileCurrentCppInner() {
+    if (!editor || !isCppFile(editorFn)) {
+        toastr.info('Please open a C++ file')
+        return null
+    }
+    const fqbn = getSetting('cpp-board')
+    if (!fqbn) {
+        toastr.warning('Select a C++ board in Settings first')
+        return null
+    }
+    const url = resolveCompileUrl()
+    if (!url) {
+        toastr.error('compile service not configured')
+        writeCppLog('compile service not configured')
+        return null
+    }
+    if (term) term.write(`Compiling ${editorFn}...\r\n`)
+    const files = await collectCppSketchFiles()
+    const result = await compileCpp({ url, files, fqbn })
+    writeCppLog(result.log)
+    if (!result.ok) {
+        const messages = {
+            compile_failed: 'Compilation failed - see Terminal for compiler output',
+            timeout: 'Compilation timed out - see Terminal for compiler output',
+            network_error: 'Cannot reach the compile service - see Terminal for details',
+        }
+        toastr.error(messages[result.error] || sanitizeHTML(result.error), 'C++ compile failed')
+    }
+    return result
+}
+
+function downloadUf2Bytes(filename, bytes) {
+    const name = String(filename || 'sketch.ino.uf2').split('/').pop() || 'sketch.ino.uf2'
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = name
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    return name
+}
+
+/* Flashes a compiled sketch by writing it to the bootloader drive the user
+   picks, falling back to downloading the UF2 when there is no directory
+   picker or the pick is cancelled. A drive whose INFO_UF2.TXT does not look
+   like an RP2/RP2350 bootloader is warned about, not refused. */
+async function flashCompiledCpp(result) {
+    if (hasDirectoryPicker()) {
+        try {
+            const { dir, info: pickedInfo } = await pickDrive()
+            let info = pickedInfo
+            if (!info) {
+                try {
+                    const fh = await dir.getFileHandle('INFO_UF2.TXT')
+                    info = parseInfoUf2(await (await fh.getFile()).text())
+                } catch (_err) {
+                    info = null
+                }
+            }
+            const model = (info && info.model) || ''
+            const boardId = (info && info.boardId) || ''
+            if (!/RP2|RP2350|Raspberry Pi/i.test(`${model} ${boardId}`)) {
+                toastr.warning(`Picked drive does not look like an RP2/RP2350 bootloader${model ? ` (${sanitizeHTML(model)})` : ''} - writing anyway`, 'C++ flash')
+            }
+            // Only now that a drive is picked: disconnecting earlier would
+            // strand the user disconnected if they cancel the picker.
+            if (portReady()) { await disconnectDevice() }
+            await writeFileToDrive(dir, result.filename, result.uf2Bytes)
+            analytics.track('C++ Flashed')
+            toastr.success(`Flashed ${result.filename}`)
+            return
+        } catch (err) {
+            if (!err || err.name !== 'AbortError') {
+                report('Cannot flash to the picked drive, downloading the UF2 instead', err)
+            }
+            // The pick was cancelled (or failed): fall through to the download
+        }
+    }
+    const name = downloadUf2Bytes(result.filename, result.uf2Bytes)
+    analytics.track('C++ UF2 Downloaded')
+    toastr.info(`Hold the BOOTSEL button while plugging your board in (or while resetting it), then copy ${name} to the drive that appears.<br/>Already running MicroPython? Open a REPL and run machine.bootloader() first, then pick the drive that appears.`, 'Downloaded UF2')
+}
+
+/* Tools menu: compile the open C++ file and download its UF2, with no drive
+   pick and no device involved. */
+export async function downloadCompiledUf2() {
+    const result = await compileCurrentCpp()
+    if (!result || !result.ok) return
+    const name = downloadUf2Bytes(result.filename, result.uf2Bytes)
+    analytics.track('C++ UF2 Downloaded')
+    toastr.success(`Downloaded ${name}`)
+}
+
 /* Arduino's "Verify": checks the open Python file without touching the device */
 export async function verifyCurrentFile() {
+    if (isCppFile(editorFn)) {
+        const result = await compileCurrentCpp()
+        if (result && result.ok) {
+            toastr.success('Done verifying.')
+            analytics.track('C++ Verified')
+        }
+        return
+    }
     if (!editor || !editorFn.endsWith('.py')) {
         toastr.info('Please open a Python file')
         return
@@ -1811,6 +2018,14 @@ export async function reboot(mode = 'hard') {
 }
 
 export async function runCurrentFile() {
+    if (isCppFile(editorFn)) {
+        const result = await compileCurrentCpp()
+        if (!result || !result.ok) return
+        // flashCompiledCpp disconnects only after a drive is picked, and
+        // the board must already be in its bootloader (BOOTSEL) by then.
+        await flashCompiledCpp(result)
+        return
+    }
     if (!port || deviceState === 'reconnecting') return;
 
     if (isInRunMode || isBusyState()) {
@@ -2202,6 +2417,7 @@ export function applyTranslation() {
         QID('py-minify').setAttribute('title',        '[Alt+Shift+M]')
         QID('py-save-compile').setAttribute('title',  `[${metaKey}+Shift+S]`)
         QID('py-disassemble').setAttribute('title',   '[Alt+Shift+D]')
+        QID('cpp-compile-download-label').innerText = T('tool.compile-cpp')
         QID('btn-conn-ws').setAttribute('title',  T('tool.conn.ws'))
         QID('btn-conn-ble').setAttribute('title', T('tool.conn.ble'))
         QID('btn-conn-usb').setAttribute('title', T('tool.conn.usb'))
@@ -2238,6 +2454,7 @@ export function applyTranslation() {
 
         QS('label[for=lang]').innerText = T('settings.lang')
         QS('label[for=zoom]').innerText = T('settings.zoom')
+        QS('label[for=cpp-board]').innerText = T('settings.cpp-board')
 
         QS('#about-cta').innerHTML = T('about.cta')
         QS('#report-bug').innerHTML = T('about.report-bug')

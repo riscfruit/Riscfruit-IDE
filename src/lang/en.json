@@ -15,7 +15,8 @@
                 "ble": "Connect Bluetooth",
                 "usb": "Connect USB/Serial"
             },
-            "terminal": "Terminal"
+            "terminal": "Terminal",
+            "compile-cpp": "Download compiled .uf2"
         },
         "menu": {
             "package-mgr": "Package Manager",
@@ -41,7 +42,8 @@
             "use-natural-sort": "Natural sorting",
             "lang": "Language",
             "zoom": "Zoom",
-            "install-package-source": "Skip compiling .py → .mpy"
+            "install-package-source": "Skip compiling .py → .mpy",
+            "cpp-board": "C++ board"
         },
         "about": {
             "cta": "If you like ViperIDE, please <a id='gh-star'>give it a GitHub star</a> ⭐ and spread the word on social media 📢",
